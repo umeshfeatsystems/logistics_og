@@ -1,0 +1,39 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.manifest
+*.spec
+
+# --- Virtual Environments ---
+venv/
+.venv/
+env/
+.env/
+
+# --- Environment Variables (CRITICAL: Never push API keys) ---
+.env
+.env.local
+
+# --- VS Code Settings ---
+.vscode/
+
+# --- Logs ---
+*.log
+
+# --- Data & Invoices (Don't push local test data) ---
+*.csv
+*.xlsx
+*.xls
+*.pdf
+*.json
+data/
+datasets/
+uploads/
+
+# --- Jupyter Notebooks (Optional: ignore checkpoints) ---
+.ipynb_checkpoints/
+
+# --- OS Generated Files ---
+.DS_Store
+Thumbs.db
