@@ -1,16 +1,54 @@
-import os
 import google.generativeai as genai
-from dotenv import load_dotenv
-from pydantic import BaseModel
+from functools import lru_cache
+from pydantic import BaseModel, Field, ValidationError
+from pydantic_settings import BaseSettings
+import sys
 
-load_dotenv()
+# --- 1. Settings Class ---
+class Settings(BaseSettings):
+    """
+    Centralized Configuration. 
+    Reads from .env file and validates types.
+    """
+    # System Config (Restore these fields)
+    ENV: str = Field(default="development", description="Environment: development, staging, production")
+    APP_NAME: str = "LogisticAI_Core"
+    DEBUG: bool = Field(default=False, description="Enable debug logging")
 
-API_KEY = os.getenv("GEMINI_API_KEY")
-if API_KEY:
-    genai.configure(api_key=API_KEY)
+    # Required Credentials
+    GEMINI_API_KEY: str = Field(..., description="Google Gemini API Key")
 
+    # Model Configuration
+    # Classification uses FLASH for speed (Routing)
+    CLASSIFIER_MODEL: str = "gemini-2.5-flash" 
+    
+    # Extraction uses PRO for reasoning (Complex Data)
+    EXTRACTOR_MODEL: str = "gemini-3-pro-preview" 
+    
+    # Generation Defaults
+    DEFAULT_TEMPERATURE: float = 0.0
+
+    class Config:
+        env_file = ".env"
+        env_file_encoding = "utf-8"
+        extra = "ignore"
+
+@lru_cache()
+def get_settings() -> Settings:
+    try:
+        return Settings()
+    except ValidationError as e:
+        print("CRITICAL: Configuration Validation Failed!")
+        print(e.json())
+        sys.exit(1)
+
+# --- 2. SDK Initialization ---
+def configure_gemini():
+    settings = get_settings()
+    genai.configure(api_key=settings.GEMINI_API_KEY)
+
+# --- 3. Schema Utilities (Centralized Here) ---
 def resolve_refs(schema, defs=None):
-    """Recursively resolve $ref in schema using definitions."""
     if defs is None:
         defs = schema.get("$defs", {}) or schema.get("definitions", {})
     
@@ -31,20 +69,19 @@ def resolve_refs(schema, defs=None):
 
 def clean_schema(schema):
     """
-    Aggressively cleans Pydantic JSON schema for Gemini compatibility.
-    Removes 'default', 'title', and handles 'anyOf' (Optional fields).
+    Cleans Pydantic JSON schema for Gemini compatibility.
     """
     schema = resolve_refs(schema)
     
     def _clean(s):
         if isinstance(s, dict):
-            # FIX: Handle Optional fields (anyOf: [type, null])
+            # Handle Optional fields (anyOf: [type, null])
             if "anyOf" in s:
                 for opt in s["anyOf"]:
                     if opt.get("type") != "null":
-                        return _clean(opt) # Flatten 'anyOf' to the actual type
+                        return _clean(opt)
             
-            # FIX: Remove forbidden keys
+            # Remove forbidden keys
             for key in ["default", "title", "$defs", "definitions"]:
                 if key in s:
                     del s[key]
@@ -61,10 +98,13 @@ def clean_schema(schema):
     return _clean(schema)
 
 def get_generation_config(response_schema=None):
+    settings = get_settings()
+    
     config = {
         "response_mime_type": "application/json",
-        "temperature": 0.0,
+        "temperature": settings.DEFAULT_TEMPERATURE,
     }
+    
     if response_schema:
         try:
             if isinstance(response_schema, type) and issubclass(response_schema, BaseModel):
@@ -74,13 +114,6 @@ def get_generation_config(response_schema=None):
                 config["response_schema"] = response_schema
         except Exception as e:
             print(f"Schema cleaning failed: {e}")
-            # Fallback: try sending raw schema if cleaning fails
             config["response_schema"] = response_schema
             
     return config
-
-# Verified Model Configuration
-CONFIG = {
-    "CLASSIFIER_MODEL": "gemini-2.5-flash",
-    "EXTRACTOR_MODEL": "gemini-3-pro-preview"
-}

@@ -4,7 +4,6 @@ import time
 import uuid
 import logging
 import asyncio
-import shutil
 from typing import List, Tuple, Optional, Dict, Any
 from datetime import datetime
 
@@ -16,53 +15,27 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field
 from pypdf import PdfReader, PdfWriter
-from dotenv import load_dotenv
+
+# --- PRODUCTION IMPORTS ---
+# Ensure models/gemini_config.py and utils/helpers.py are present
+from models.gemini_config import get_settings, configure_gemini, get_generation_config
+from utils.helpers import setup_logging, calculate_cost, AppError
+
+# 1. INITIALIZATION & CONFIGURATION
+# ==========================================
+logger = setup_logging(__name__)
+
+try:
+    settings = get_settings()
+    configure_gemini()
+    logger.info(f"System initialized in [{settings.ENV}] mode")
+except Exception as e:
+    logger.critical(f"Critical Startup Failure: {e}")
+    exit(1)
 
 # ==========================================
-# 1. CONFIGURATION & ENVIRONMENT
+# 2. UTILITY FUNCTIONS (PDF Specific)
 # ==========================================
-load_dotenv()
-
-def setup_logging():
-    log_level = os.getenv("LOG_LEVEL", "INFO")
-    logging.basicConfig(
-        level=getattr(logging, log_level),
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    )
-    return logging.getLogger("logistics_monolith")
-
-logger = setup_logging()
-
-API_KEY = os.getenv("GEMINI_API_KEY")
-if not API_KEY:
-    logger.warning("GEMINI_API_KEY not found in environment variables.")
-else:
-    genai.configure(api_key=API_KEY)
-
-CONFIG = {
-    "CLASSIFIER_MODEL": "gemini-2.5-flash",
-    "EXTRACTOR_MODEL": "gemini-3-pro-preview"
-}
-
-PRICING = {
-    "gemini-2.5-flash": {"input": 0.075, "output": 0.30},
-    "gemini-3-pro-preview": {"input": 3.50, "output": 10.50},
-    "default": {"input": 3.50, "output": 10.50}
-}
-
-# ==========================================
-# 2. UTILITY FUNCTIONS
-# ==========================================
-def calculate_cost(model_name, input_tokens, output_tokens):
-    pricing = PRICING.get("default")
-    for key in PRICING:
-        if key in model_name:
-            pricing = PRICING[key]
-            break
-    input_cost = (input_tokens / 1_000_000) * pricing["input"]
-    output_cost = (output_tokens / 1_000_000) * pricing["output"]
-    return round(input_cost + output_cost, 6)
-
 def get_pdf_page_count(file_content: bytes) -> int:
     try:
         reader = PdfReader(io.BytesIO(file_content))
@@ -71,24 +44,33 @@ def get_pdf_page_count(file_content: bytes) -> int:
         return 0
 
 def split_pdf(original_pdf_path: str, ranges: List[List[int]], output_dir: str, prefix: str) -> List[str]:
-    reader = PdfReader(original_pdf_path)
-    output_paths = []
-    if not os.path.exists(output_dir): os.makedirs(output_dir)
-    for i, (start, end) in enumerate(ranges):
-        writer = PdfWriter()
-        if start < 1: start = 1
-        if end > len(reader.pages): end = len(reader.pages)
-        for page_num in range(start - 1, end):
-            writer.add_page(reader.pages[page_num])
-        output_filename = f"{prefix}_{i+1}_{start}-{end}.pdf"
-        output_path = os.path.join(output_dir, output_filename)
-        with open(output_path, "wb") as f:
-            writer.write(f)
-        output_paths.append(output_path)
-    return output_paths
+    try:
+        reader = PdfReader(original_pdf_path)
+        output_paths = []
+        if not os.path.exists(output_dir): 
+            os.makedirs(output_dir)
+            
+        for i, (start, end) in enumerate(ranges):
+            writer = PdfWriter()
+            if start < 1: start = 1
+            if end > len(reader.pages): end = len(reader.pages)
+            
+            for page_num in range(start - 1, end):
+                writer.add_page(reader.pages[page_num])
+                
+            output_filename = f"{prefix}_{i+1}_{start}-{end}.pdf"
+            output_path = os.path.join(output_dir, output_filename)
+            
+            with open(output_path, "wb") as f:
+                writer.write(f)
+            output_paths.append(output_path)
+        return output_paths
+    except Exception as e:
+        logger.error(f"PDF Split Error: {e}")
+        raise AppError(f"Failed to split PDF: {str(e)}")
 
 # ==========================================
-# 3. PYDANTIC SCHEMAS
+# 3. PYDANTIC SCHEMAS (UPDATED)
 # ==========================================
 class InvoiceItem(BaseModel):
     item_no: Optional[str] = None
@@ -104,6 +86,11 @@ class InvoiceItem(BaseModel):
     item_cth: Optional[str] = None
 
 class Invoice(BaseModel):
+    # --- METADATA ---
+    model_reasoning: str = Field(..., description="Explain logical steps used to locate Total Amount and Seller.")
+    confidence_score: float = Field(..., description="Confidence score between 0.0 and 1.0")
+    
+    # --- DATA ---
     invoice_number: Optional[str] = None
     invoice_date: Optional[str] = None
     seller_name: Optional[str] = Field(None, description="Supplier Name")
@@ -118,19 +105,24 @@ class Invoice(BaseModel):
     items: List[InvoiceItem] = Field(default_factory=list)
 
 class AirwayBill(BaseModel):
-    master_awb_no: Optional[str] = None
-    house_awb_no: Optional[str] = None
+    # --- METADATA ---
+    model_reasoning: str = Field(..., description="Explain how MAWB and Weights were identified.")
+    
+    # --- DATA ---
+    master_awb_no: Optional[str] = Field(None, description="The 11-digit Master Airway Bill number")
+    house_awb_no: Optional[str] = Field(None, description="The House Airway Bill number (HAWB)")
     shipper_name: Optional[str] = None
-    pkg_in_qty: Optional[str] = None
-    gross_weight_kg: Optional[str] = None
-    chargeable_weight_kg: Optional[str] = None
+    pkg_in_qty: Optional[str] = Field(None, description="Total count of pieces/packages (RCP)")
+    gross_weight_kg: Optional[str] = Field(None, description="Total Gross Weight")
+    chargeable_weight_kg: Optional[str] = Field(None, description="Total Chargeable Weight")
     total_freight: Optional[str] = None
-    currency: Optional[str] = None
+    currency: Optional[str] = Field(None, description="Currency code for freight charges (e.g. USD, EUR)")
     items: List[InvoiceItem] = Field(default_factory=list, description="Summary of goods")
 
 class DocumentClassification(BaseModel):
     invoices: List[List[int]] = Field(default_factory=list)
     airway_bills: List[List[int]] = Field(default_factory=list)
+    reasoning: Optional[str] = Field(None, description="Reasoning for page splitting decisions")
 
 class ExtractionResult(BaseModel):
     document_type: str 
@@ -155,85 +147,54 @@ class JobStatusResponse(BaseModel):
     error: Optional[str] = None
 
 # ==========================================
-# 4. AI GENERATION CONFIG HELPERS
+# 4. BUSINESS LOGIC & PROMPTS (FIXED)
 # ==========================================
-def resolve_refs(schema, defs=None):
-    if defs is None: defs = schema.get("$defs", {}) or schema.get("definitions", {})
-    if isinstance(schema, dict):
-        if "$ref" in schema:
-            ref = schema["$ref"]
-            name = ref.split("/")[-1]
-            if name in defs: return resolve_refs(defs[name], defs)
-        new_schema = {}
-        for k, v in schema.items():
-            if k in ["$defs", "definitions"]: continue
-            new_schema[k] = resolve_refs(v, defs)
-        return new_schema
-    elif isinstance(schema, list):
-        return [resolve_refs(item, defs) for item in schema]
-    return schema
 
-def clean_schema(schema):
-    schema = resolve_refs(schema)
-    def _clean(s):
-        if isinstance(s, dict):
-            if "anyOf" in s:
-                for opt in s["anyOf"]:
-                    if opt.get("type") != "null": return _clean(opt)
-            for key in ["default", "title", "$defs", "definitions"]:
-                if key in s: del s[key]
-            for key, value in s.items(): s[key] = _clean(value)
-        elif isinstance(s, list):
-            for i, item in enumerate(s): s[i] = _clean(item)
-        return s
-    return _clean(schema)
-
-def get_generation_config(response_schema=None):
-    config = {"response_mime_type": "application/json", "temperature": 0.0}
-    if response_schema:
-        try:
-            if isinstance(response_schema, type) and issubclass(response_schema, BaseModel):
-                raw_schema = response_schema.model_json_schema()
-                config["response_schema"] = clean_schema(raw_schema)
-            else:
-                config["response_schema"] = response_schema
-        except Exception as e:
-            logger.error(f"Schema cleaning failed: {e}")
-            config["response_schema"] = response_schema
-    return config
-
-# ==========================================
-# 5. BUSINESS LOGIC & PROMPTS
-# ==========================================
 CLASSIFICATION_PROMPT = """
-You are a Senior Document Router. Analyze this PDF.
+You are a Senior Document Router. Analyze this PDF structure.
 ### MISSION:
-Identify page ranges for:
-1. **INVOICE** (Look for "Invoice No", "Tax Invoice", "Total Amount")
-2. **AIRWAY BILL** (Look for "Master AWB", "House AWB", "Shipper", "Consignee")
-### RULES:
-- IGNORE "Shipping Instructions", "Packing List".
-- Return strictly valid page numbers.
-- Multi-page documents: Return the [start, end] range.
+1. Identify the logical page ranges for **INVOICES** and **AIRWAY BILLS**.
+2. **REASONING:** Briefly explain why you grouped these pages.
+3. IGNORE non-essential docs like "Packing List" unless attached to invoice.
+
+Return strictly valid page numbers in [start, end] format.
 """
 
 INVOICE_PROMPT = """
-You are a forensic Customs Data Extractor. Extract data for Customs Filing.
+You are a forensic Customs Data Extractor. 
+### MISSION:
+Extract data for Customs Filing with forensic precision.
+
+### CRITICAL INSTRUCTION - REASONING:
+Before populating the fields, analyze the document layout.
+In the `model_reasoning` field, explain:
+1. Where you found the **Total Amount** (e.g., "Bottom right of page 1").
+2. How you identified the **Seller** vs the **Buyer**.
+
 ### FIELD MAPPING:
 - **Seller Name:** Map to `seller_name`.
 - **IncoTerms:** Map to `invoice_toi` (e.g. FCA, FOB).
 - **Total Amount:** Map to `total_amount`.
-### LINE ITEMS:
-- **Description:** `item_description`
-- **Part No:** `item_part_no`
-- **HS Code:** `hsn_code`
 """
 
+# --- FIXED AWB PROMPT ---
 AWB_PROMPT = """
-Extract AIRWAY BILL details.
-- Map "Shipper" to `shipper_name`.
-- Map "Master AWB" to `master_awb_no` (Clean digits).
-- Map "House AWB" to `house_awb_no`.
+You are a Logistics Document Specialist. Extract Airway Bill details.
+
+### MISSION:
+Extract the following fields precisely. If a field is not found, leave it null.
+
+### FIELD MAPPING:
+1. **Master AWB (`master_awb_no`):** Look for the 11-digit MAWB number (top corners).
+2. **House AWB (`house_awb_no`):** Look for the HAWB Number (often below MAWB).
+3. **Shipper (`shipper_name`):** The name of the sender/exporter.
+4. **Gross Weight (`gross_weight_kg`):** The "Actual Gross Weight" or "G.W.".
+5. **Chargeable Weight (`chargeable_weight_kg`):** The "Chargeable Weight" or "Chg. Wt.".
+6. **Quantity (`pkg_in_qty`):** The "No. of Pieces", "RCP", or package count.
+7. **Currency (`currency`):** The 3-letter currency code (EUR, USD, etc.) associated with freight/valuation charges.
+
+### REASONING:
+In `model_reasoning`, explain explicitly which numbers you selected for MAWB vs HAWB, and where you found the Weights.
 """
 
 async def execute_with_retry_async(func, retries=3, delay=2):
@@ -242,7 +203,7 @@ async def execute_with_retry_async(func, retries=3, delay=2):
         try:
             return await func()
         except Exception as e:
-            logger.warning(f"Retry {i+1}: {e}")
+            logger.warning(f"Retry {i+1} failed: {e}")
             last_err = e
             await asyncio.sleep(delay)
     raise last_err
@@ -260,17 +221,32 @@ class PostProcessor:
         return data
 
     def process_airway_bill(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        # Helper to clean strings
+        def clean_str(val): 
+            return str(val).strip() if val else None
+            
         def clean_awb(value):
             if not value: return None
+            # Keep only alphanumeric (removes dashes/spaces)
             return "".join(filter(str.isalnum, str(value)))
+            
+        def clean_numeric_str(value):
+            if not value: return None
+            # Remove 'kg', 'lbs', spaces, keeping numbers and decimals
+            return "".join(c for c in str(value) if c.isdigit() or c == '.')
+
+        # Apply Cleaning
         if "master_awb_no" in data: data["master_awb_no"] = clean_awb(data["master_awb_no"])
         if "house_awb_no" in data: data["house_awb_no"] = clean_awb(data["house_awb_no"])
+        if "gross_weight_kg" in data: data["gross_weight_kg"] = clean_numeric_str(data["gross_weight_kg"])
+        if "chargeable_weight_kg" in data: data["chargeable_weight_kg"] = clean_numeric_str(data["chargeable_weight_kg"])
+        
         return data
 
 post_processor = PostProcessor()
 
 # ==========================================
-# 6. AI SERVICE FUNCTIONS
+# 5. AI SERVICE FUNCTIONS
 # ==========================================
 async def classify_documents(pdf_path: str, model_name: str) -> DocumentClassification:
     try:
@@ -314,8 +290,9 @@ async def extract_data(pdf_path: str, model_name: str, doc_type: str) -> Tuple[A
     else:
         prompt = AWB_PROMPT
         schema = AirwayBill
-        
+    
     config = get_generation_config(response_schema=schema)
+    
     async def _call():
         return await model.generate_content_async(
             [prompt, pdf_file], 
@@ -338,7 +315,7 @@ async def extract_data(pdf_path: str, model_name: str, doc_type: str) -> Tuple[A
         return schema(), None
 
 # ==========================================
-# 7. FASTAPI APPLICATION & LOGIC
+# 6. FASTAPI APPLICATION
 # ==========================================
 app = FastAPI(title="Logistics Monolith API")
 
@@ -365,13 +342,12 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     )
 
 async def run_pipeline(job_id: str, file_path: str, model_name: str):
-    """Executes the full pipeline and updates the JOBS dict."""
     try:
         JOBS[job_id]["status"] = "classifying"
         start_time = time.time()
         
-        logger.info(f"Job {job_id}: Classifying...")
-        classification = await classify_documents(file_path, CONFIG["CLASSIFIER_MODEL"])
+        logger.info(f"Job {job_id}: Classifying with {settings.CLASSIFIER_MODEL}...")
+        classification = await classify_documents(file_path, settings.CLASSIFIER_MODEL)
         JOBS[job_id]["classification"] = classification.dict()
         
         JOBS[job_id]["status"] = "splitting"
@@ -379,6 +355,7 @@ async def run_pipeline(job_id: str, file_path: str, model_name: str):
         for r in classification.invoices: split_tasks.append({"type": "invoice", "range": r})
         for r in classification.airway_bills: split_tasks.append({"type": "airway_bill", "range": r})
         
+        # Fallback Logic
         ranges = [t["range"] for t in split_tasks]
         if not ranges:
              split_tasks = [{"type": "invoice", "range": [1, 1]}]
@@ -424,6 +401,8 @@ async def run_pipeline(job_id: str, file_path: str, model_name: str):
         JOBS[job_id]["completed_at"] = datetime.now()
         JOBS[job_id]["processing_time_seconds"] = time.time() - start_time
         
+        logger.info(f"Job {job_id} Completed in {JOBS[job_id]['processing_time_seconds']:.2f}s")
+        
     except Exception as e:
         logger.error(f"Job {job_id} Failed: {e}")
         JOBS[job_id]["status"] = "failed"
@@ -431,9 +410,6 @@ async def run_pipeline(job_id: str, file_path: str, model_name: str):
 
 @app.post("/api/v1/process-document", response_model=JobStatusResponse)
 async def process_document(file: UploadFile = File(...)):
-    """
-    Synchronous Endpoint: Uploads file -> Waits for Processing -> Returns Final JSON
-    """
     if file.content_type != "application/pdf":
         raise HTTPException(status_code=400, detail="Only PDF allowed.")
 
@@ -445,24 +421,18 @@ async def process_document(file: UploadFile = File(...)):
         with open(file_path, "wb") as f:
             f.write(content)
     except Exception as e:
+        logger.error(f"Upload failed: {e}")
         raise HTTPException(status_code=500, detail="Upload failed.")
         
-    # Initialize Job Entry
     JOBS[job_id] = {
         "job_id": job_id,
         "status": "queued",
         "created_at": datetime.now(),
         "file_name": file.filename,
-        "model_used": CONFIG["EXTRACTOR_MODEL"]
+        "model_used": settings.EXTRACTOR_MODEL 
     }
     
-    # ---------------------------------------------------------
-    # BLOCKING CALL: We await the entire pipeline here.
-    # The client will wait until this function finishes.
-    # ---------------------------------------------------------
-    await run_pipeline(job_id, file_path, CONFIG["EXTRACTOR_MODEL"])
-    
-    # Return the final result immediately
+    await run_pipeline(job_id, file_path, settings.EXTRACTOR_MODEL)
     return JobStatusResponse(**JOBS[job_id])
 
 if __name__ == "__main__":
