@@ -26,8 +26,6 @@ env/
 *.xlsx
 *.xls
 *.pdf
-*.json
-data/
 datasets/
 uploads/
 

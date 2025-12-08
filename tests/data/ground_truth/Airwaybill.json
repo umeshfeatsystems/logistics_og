@@ -1,0 +1,54 @@
+[
+  {
+    "File Name": "HAWB_SIN-10076768_SGSIN261120252025112618251148799999AFHAWB.pdf",
+    "Page Range": "1-1",
+    "master_awb_no": 17617629931,
+    "house_awb_no": "SIN10076768",
+    "pkg_in_qty": 2,
+    "gross_weight_kg": 176,
+    "chargeable_weight_kg": 300,
+    "total_frieght": 850,
+    "frieght_currency": "SGD"
+  },
+  {
+    "File Name": "neb06511186.pdf",
+    "Page Range": "1-1",
+    "master_awb_no": 29760626370,
+    "house_awb_no": "NEB06511186",
+    "pkg_in_qty": 11,
+    "gross_weight_kg": 905.6,
+    "chargeable_weight_kg": 1103,
+    "frieght_currency": "EUR"
+  },
+  {
+    "File Name": "KM_558e25112116370.pdf",
+    "Page Range": "1-1",
+    "master_awb_no": 15732961773,
+    "house_awb_no": "NEB06632463",
+    "pkg_in_qty": 8,
+    "gross_weight_kg": 1122.1,
+    "chargeable_weight_kg": 1122.5,
+    "frieght_currency": "EUR"
+  },
+  {
+    "File Name": "KM_558e25070116141.pdf",
+    "Page Range": "1-1",
+    "master_awb_no": 23507298001,
+    "house_awb_no": "NEB06510814",
+    "pkg_in_qty": 1,
+    "gross_weight_kg": 82.7,
+    "chargeable_weight_kg": 184,
+    "frieght_currency": "EUR"
+  },
+  {
+    "File Name": "NUE25848073.pdf",
+    "Page Range": "1-1",
+    "master_awb_no": 2024630760,
+    "house_awb_no": "NUE25848073",
+    "pkg_in_qty": 1,
+    "gross_weight_kg": 200,
+    "chargeable_weight_kg": 200,
+    "total_frieght": 1127,
+    "frieght_currency": "EUR"
+  }
+]
