@@ -17,7 +17,6 @@ from pydantic import BaseModel, Field
 from pypdf import PdfReader, PdfWriter
 
 # --- PRODUCTION IMPORTS ---
-# Ensure models/gemini_config.py and utils/helpers.py are present
 from models.gemini_config import get_settings, configure_gemini, get_generation_config
 from utils.helpers import setup_logging, calculate_cost, AppError
 
@@ -70,7 +69,7 @@ def split_pdf(original_pdf_path: str, ranges: List[List[int]], output_dir: str, 
         raise AppError(f"Failed to split PDF: {str(e)}")
 
 # ==========================================
-# 3. PYDANTIC SCHEMAS (UPDATED)
+# 3. PYDANTIC SCHEMAS
 # ==========================================
 class InvoiceItem(BaseModel):
     item_no: Optional[str] = None
@@ -147,7 +146,7 @@ class JobStatusResponse(BaseModel):
     error: Optional[str] = None
 
 # ==========================================
-# 4. BUSINESS LOGIC & PROMPTS (FIXED)
+# 4. BUSINESS LOGIC & PROMPTS
 # ==========================================
 
 CLASSIFICATION_PROMPT = """
@@ -177,7 +176,6 @@ In the `model_reasoning` field, explain:
 - **Total Amount:** Map to `total_amount`.
 """
 
-# --- FIXED AWB PROMPT ---
 AWB_PROMPT = """
 You are a Logistics Document Specialist. Extract Airway Bill details.
 
@@ -221,21 +219,17 @@ class PostProcessor:
         return data
 
     def process_airway_bill(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        # Helper to clean strings
         def clean_str(val): 
             return str(val).strip() if val else None
             
         def clean_awb(value):
             if not value: return None
-            # Keep only alphanumeric (removes dashes/spaces)
             return "".join(filter(str.isalnum, str(value)))
             
         def clean_numeric_str(value):
             if not value: return None
-            # Remove 'kg', 'lbs', spaces, keeping numbers and decimals
             return "".join(c for c in str(value) if c.isdigit() or c == '.')
 
-        # Apply Cleaning
         if "master_awb_no" in data: data["master_awb_no"] = clean_awb(data["master_awb_no"])
         if "house_awb_no" in data: data["house_awb_no"] = clean_awb(data["house_awb_no"])
         if "gross_weight_kg" in data: data["gross_weight_kg"] = clean_numeric_str(data["gross_weight_kg"])
@@ -312,7 +306,18 @@ async def extract_data(pdf_path: str, model_name: str, doc_type: str) -> Tuple[A
         return schema.model_validate_json(response.text), usage
     except Exception as e:
         logger.error(f"Extraction failed for {doc_type}: {e}")
-        return schema(), None
+        # --- CRITICAL FIX: Return a safe fallback with required fields ---
+        fallback_data = {
+            "model_reasoning": f"Extraction FAILED due to error: {str(e)}",
+            "confidence_score": 0.0
+        }
+        # Only create the object if we can satisfy mandatory fields
+        try:
+            return schema(**fallback_data), None
+        except:
+            # Absolute worst case fallback if schema has other requirements
+            # We assume schema has optional fields except for reasoning/score
+            return schema.construct(**fallback_data), None
 
 # ==========================================
 # 6. FASTAPI APPLICATION

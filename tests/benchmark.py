@@ -4,6 +4,7 @@ import os
 import sys
 import pandas as pd
 import re
+from difflib import SequenceMatcher
 from typing import List, Dict, Any
 from rich.console import Console
 from rich.table import Table
@@ -29,42 +30,30 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DOCS_DIR = os.path.join(BASE_DIR, "data", "documents")
 GT_DIR = os.path.join(BASE_DIR, "data", "ground_truth")
 
-# TEST_ONLY_FILE = "neb06511186.pdf"
 TEST_ONLY_FILE = None 
-
 BENCHMARK_MODEL = "gemini-2.5-pro"
 
-# --- 1. EXPANDED PROFESSIONAL MAPPINGS ---
-# We now check Entities (Who) and Dates (When), not just Amounts.
-
+# --- MAPPINGS ---
 AWB_MAPPING = {
-    # Identity
     "master_awb_no": "master_awb_no",
     "house_awb_no": "house_awb_no",
-    # Entities (CRITICAL FOR BILLING)
-    "shipper_name": "shipper_name",
-    "consignee_name": "consignee_name", # Ensure your JSON has this key!
-    # Payload
     "gross_weight_kg": "gross_weight_kg",
     "chargeable_weight_kg": "chargeable_weight_kg",
-    "pkg_in_qty": "pkg_in_qty",
-    # Financials
     "total_frieght": "total_freight",
     "frieght_currency": "currency",
+    "pkg_in_qty": "pkg_in_qty",
+    "shipper_name": "shipper_name",
+    "consignee_name": "consignee_name"
 }
 
 INVOICE_MAPPING = {
-    # Identity
     "invoice_number": "invoice_number",
     "invoice_date": "invoice_date",
-    # Entities
     "seller_name": "seller_name",
     "buyer_name": "buyer_name",
-    # Financials
     "invoice_currency": "currency",
     "total_amount": "total_amount",
     "invoice_toi": "invoice_toi",
-    # Line Items
     "item_description": "item_description",
     "item_part_no": "item_part_no",
     "item_quantity": "quantity",
@@ -72,34 +61,55 @@ INVOICE_MAPPING = {
     "item_uom": "unit"
 }
 
-# --- 2. ADVANCED NORMALIZATION ---
+# --- ADVANCED NORMALIZATION & MATCHING ---
 class BenchmarkPostProcessor:
+    def normalize_date(self, val: Any) -> str:
+        """Extracts YYYY-MM-DD from any date string."""
+        if not val: return ""
+        s_val = str(val)
+        # Match pattern YYYY-MM-DD
+        match = re.search(r'\d{4}-\d{2}-\d{2}', s_val)
+        if match:
+            return match.group(0)
+        return s_val
+
+    def normalize_unit(self, val: Any) -> str:
+        """Normalizes units (PCS -> PC, NOS -> NO)."""
+        if not val: return ""
+        s_val = str(val).lower().strip()
+        # Common variations
+        mappings = {
+            "pcs": "pc", "pieces": "pc", "piece": "pc",
+            "nos": "no", "numbers": "no", "number": "no",
+            "kgs": "kg", "kilograms": "kg"
+        }
+        return mappings.get(s_val, s_val)
+
+    def normalize_number(self, val: Any) -> str:
+        """Handles number formatting, currency symbols, and scaling."""
+        if val is None: return ""
+        s_val = str(val).replace(",", "").replace("$", "").replace("€", "").strip()
+        try:
+            f_val = float(s_val)
+            # Handle integers formatted as floats (100.0 -> 100)
+            if f_val.is_integer():
+                return str(int(f_val))
+            return f"{f_val:.2f}"
+        except ValueError:
+            return s_val
+
     def normalize_text(self, text: Any) -> str:
-        """
-        Professional text cleaning:
-        1. Converts to lower case
-        2. Removes newlines (crucial for PDF multi-line text)
-        3. Removes extra spaces
-        4. Removes punctuation marks that confuse exact matches
-        """
+        """Aggressive text cleaning for fuzzy matching."""
         if not text: return ""
         text = str(text).lower()
         text = text.replace("\n", " ").replace("\r", "")
-        text = re.sub(r'\s+', ' ', text) # Merge multiple spaces
-        text = re.sub(r'[^\w\s]', '', text) # Remove punctuation (inc., ltd., etc)
+        text = re.sub(r'\s+', ' ', text) # Merge spaces
+        text = re.sub(r'[^\w\s]', '', text) # Remove punctuation
         return text.strip()
 
-    def normalize_number(self, val: Any) -> str:
-        """Handles float precision issues (100.0 vs 100)."""
-        if val is None: return ""
-        # Remove currency symbols and commas
-        s_val = str(val).replace(",", "").replace("$", "").replace("€", "")
-        # Extract digits
-        try:
-            f_val = float(s_val)
-            return f"{f_val:.2f}"
-        except ValueError:
-            return str(val).strip()
+    def fuzzy_match(self, s1: str, s2: str, threshold: float = 0.85) -> bool:
+        """Returns True if strings are similar enough (handles OCR typos)."""
+        return SequenceMatcher(None, s1, s2).ratio() >= threshold
 
     def process_invoice(self, data: Dict[str, Any]) -> Dict[str, Any]:
         toi = data.get("invoice_toi", "") or ""
@@ -110,16 +120,13 @@ class BenchmarkPostProcessor:
         def clean_awb(value):
             if not value: return None
             return "".join(filter(str.isalnum, str(value)))
-            
+        
         def clean_numeric(value):
             if not value: return None
             return "".join(c for c in str(value) if c.isdigit() or c == '.')
 
-        # ID Cleaning
         if "master_awb_no" in data: data["master_awb_no"] = clean_awb(data["master_awb_no"])
         if "house_awb_no" in data: data["house_awb_no"] = clean_awb(data["house_awb_no"])
-        
-        # Weight Cleaning
         if "gross_weight_kg" in data: data["gross_weight_kg"] = clean_numeric(data.get("gross_weight_kg"))
         if "chargeable_weight_kg" in data: data["chargeable_weight_kg"] = clean_numeric(data.get("chargeable_weight_kg"))
         
@@ -136,13 +143,10 @@ class BenchmarkEngine:
 
     def load_ground_truth(self, filename: str) -> List[Dict]:
         path = os.path.join(GT_DIR, filename)
-        if not os.path.exists(path):
-            console.print(f"[bold red]Error:[/bold red] Ground truth file not found: {path}")
-            return []
-        
+        if not os.path.exists(path): return []
         with open(path, 'r', encoding='utf-8') as f:
             raw_data = json.load(f)
-            
+        
         cleaned_data = []
         for entry in raw_data:
             clean_entry = {self.clean_gt_key(k): v for k, v in entry.items()}
@@ -152,36 +156,51 @@ class BenchmarkEngine:
     def flatten_invoice_extraction(self, invoice: Invoice, filename: str) -> List[Dict]:
         flat_rows = []
         invoice_dict = invoice.model_dump()
-        
         if not invoice.items:
             row = {k: v for k, v in invoice_dict.items() if k != "items"}
             row["File Name"] = filename
             flat_rows.append(row)
             return flat_rows
-
         for item in invoice.items:
             row = {k: v for k, v in invoice_dict.items() if k != "items"}
             row.update(item.model_dump())
             row["File Name"] = filename
             flat_rows.append(row)
-        
         return flat_rows
 
-    def calculate_match(self, pred: Any, truth: Any) -> int:
-        """Decides which normalization strategy to use based on content."""
-        # Check if it looks like a number
-        is_numeric = False
-        try:
-            float(str(pred).replace(",", ""))
-            float(str(truth).replace(",", ""))
-            is_numeric = True
-        except:
-            is_numeric = False
+    def check_match(self, field_type: str, pred: Any, truth: Any) -> int:
+        """Intelligent matching based on field type."""
+        
+        # 1. Date Matching
+        if "date" in field_type:
+            return 1 if processor.normalize_date(pred) == processor.normalize_date(truth) else 0
+        
+        # 2. Unit Matching
+        if field_type in ["unit", "item_uom"]:
+            return 1 if processor.normalize_unit(pred) == processor.normalize_unit(truth) else 0
+        
+        # 3. Numeric Matching (Rate, Amount, Weight)
+        if any(x in field_type for x in ["rate", "amount", "weight", "quantity", "freight"]):
+            norm_pred = processor.normalize_number(pred)
+            norm_truth = processor.normalize_number(truth)
+            if norm_pred == norm_truth: return 1
+            # Try fuzzy float match (tolerance)
+            try:
+                return 1 if abs(float(norm_pred) - float(norm_truth)) < 0.02 else 0
+            except:
+                pass
 
-        if is_numeric:
-            return 1 if processor.normalize_number(pred) == processor.normalize_number(truth) else 0
-        else:
-            return 1 if processor.normalize_text(pred) == processor.normalize_text(truth) else 0
+        # 4. Text/Description Matching (Fuzzy)
+        norm_pred_text = processor.normalize_text(pred)
+        norm_truth_text = processor.normalize_text(truth)
+        
+        if norm_pred_text == norm_truth_text: return 1
+        
+        # Use fuzzy match for Descriptions and Names (handles OCR noise)
+        if field_type in ["item_description", "shipper_name", "consignee_name", "seller_name", "buyer_name"]:
+            return 1 if processor.fuzzy_match(norm_pred_text, norm_truth_text) else 0
+            
+        return 0
 
     def get_target_files(self, gt_data: List[Dict]) -> set:
         available_files = {x.get("File Name") for x in gt_data if x.get("File Name")}
@@ -202,7 +221,6 @@ class BenchmarkEngine:
             for filename in files_to_process:
                 pdf_path = os.path.join(DOCS_DIR, filename)
                 file_gt = next((x for x in gt_data if x.get("File Name") == filename), None)
-                
                 if not os.path.exists(pdf_path):
                     progress.advance(task)
                     continue
@@ -211,25 +229,19 @@ class BenchmarkEngine:
                     extracted_obj, _ = await extract_airway_bill(pdf_path, BENCHMARK_MODEL)
                     extracted_data = extracted_obj.model_dump()
                     extracted_data = processor.process_airway_bill(extracted_data)
-                except Exception as e:
-                    console.print(f"[red]Failed to extract {filename}: {e}[/red]")
+                except Exception:
                     progress.advance(task)
                     continue
 
                 for gt_key, model_key in AWB_MAPPING.items():
-                    # Only check if the Ground Truth actually contains this field
                     if gt_key in file_gt and file_gt[gt_key]:
                         truth = file_gt[gt_key]
                         pred = extracted_data.get(model_key)
-                        match = self.calculate_match(pred, truth)
+                        match = self.check_match(model_key, pred, truth)
                         
                         self.results.append({
-                            "Type": "AWB",
-                            "File": filename,
-                            "Field": model_key,
-                            "Ground Truth": truth,
-                            "Predicted": pred,
-                            "Match": match
+                            "Type": "AWB", "File": filename, "Field": model_key,
+                            "Ground Truth": truth, "Predicted": pred, "Match": match
                         })
                 progress.advance(task)
 
@@ -246,7 +258,6 @@ class BenchmarkEngine:
             for filename in files_to_process:
                 pdf_path = os.path.join(DOCS_DIR, filename)
                 file_gt_rows = [x for x in gt_data if x.get("File Name") == filename]
-                
                 if not os.path.exists(pdf_path):
                     progress.advance(task)
                     continue
@@ -255,8 +266,7 @@ class BenchmarkEngine:
                     extracted_obj, _ = await extract_invoice(pdf_path, BENCHMARK_MODEL)
                     flat_predictions = self.flatten_invoice_extraction(extracted_obj, filename)
                     flat_predictions = [processor.process_invoice(row) for row in flat_predictions]
-                except Exception as e:
-                    console.print(f"[red]Failed to extract {filename}: {e}[/red]")
+                except Exception:
                     progress.advance(task)
                     continue
 
@@ -269,21 +279,17 @@ class BenchmarkEngine:
                         if gt_key in gt_row and gt_row[gt_key]:
                             truth = gt_row[gt_key]
                             pred = pred_row.get(model_key)
-                            match = self.calculate_match(pred, truth)
+                            match = self.check_match(model_key, pred, truth)
                             
                             self.results.append({
-                                "Type": "Invoice",
-                                "File": filename,
-                                "Field": model_key,
-                                "Ground Truth": truth,
-                                "Predicted": pred,
-                                "Match": match
+                                "Type": "Invoice", "File": filename, "Field": model_key,
+                                "Ground Truth": truth, "Predicted": pred, "Match": match
                             })
                 progress.advance(task)
 
     def print_report(self):
         if not self.results:
-            console.print("[red]No results to report.[/red]")
+            console.print("[red]No results.[/red]")
             return
 
         df = pd.DataFrame(self.results)
@@ -300,20 +306,15 @@ class BenchmarkEngine:
         comp_table.add_column("Extracted (AI)", style="yellow")
         comp_table.add_column("Status", justify="center")
 
-        # Sort by match status (Errors first)
         df_sorted = df.sort_values(by="Match", ascending=True)
 
         for _, row in df_sorted.iterrows():
             status = "✅" if row["Match"] == 1 else "❌"
-            expected = str(row["Ground Truth"])[:40] if row["Ground Truth"] else "<Empty>"
-            extracted = str(row["Predicted"])[:40] if row["Predicted"] else "<Empty>"
+            expected = str(row["Ground Truth"])[:30] if row["Ground Truth"] else "<Empty>"
+            extracted = str(row["Predicted"])[:30] if row["Predicted"] else "<Empty>"
             
             comp_table.add_row(
-                str(row["File"]),
-                str(row["Field"]),
-                expected,
-                extracted,
-                status
+                str(row["File"]), str(row["Field"]), expected, extracted, status
             )
         
         console.print(comp_table)

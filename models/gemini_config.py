@@ -10,7 +10,7 @@ class Settings(BaseSettings):
     Centralized Configuration. 
     Reads from .env file and validates types.
     """
-    # System Config (Restore these fields)
+    # System Config
     ENV: str = Field(default="development", description="Environment: development, staging, production")
     APP_NAME: str = "LogisticAI_Core"
     DEBUG: bool = Field(default=False, description="Enable debug logging")
@@ -19,10 +19,7 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = Field(..., description="Google Gemini API Key")
 
     # Model Configuration
-    # Classification uses FLASH for speed (Routing)
     CLASSIFIER_MODEL: str = "gemini-2.5-flash" 
-    
-    # Extraction uses PRO for reasoning (Complex Data)
     EXTRACTOR_MODEL: str = "gemini-3-pro-preview" 
     
     # Generation Defaults
@@ -47,7 +44,7 @@ def configure_gemini():
     settings = get_settings()
     genai.configure(api_key=settings.GEMINI_API_KEY)
 
-# --- 3. Schema Utilities (Centralized Here) ---
+# --- 3. Schema Utilities ---
 def resolve_refs(schema, defs=None):
     if defs is None:
         defs = schema.get("$defs", {}) or schema.get("definitions", {})
@@ -103,6 +100,7 @@ def get_generation_config(response_schema=None):
     config = {
         "response_mime_type": "application/json",
         "temperature": settings.DEFAULT_TEMPERATURE,
+        "max_output_tokens": 8192,  # <--- CRITICAL FIX: Prevent JSON Truncation
     }
     
     if response_schema:
